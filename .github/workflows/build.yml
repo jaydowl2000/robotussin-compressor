@@ -37,8 +37,7 @@ jobs:
             libxrandr-dev libxcursor-dev libfreetype-dev libfontconfig1-dev
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
-
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64" -DCMAKE_OSX_DEPLOYMENT_TARGET=12.0
       - name: Build the plugin
         run: cmake --build build --config Release --target BusCompressor_VST3 BusCompressor_Standalone --parallel
 
