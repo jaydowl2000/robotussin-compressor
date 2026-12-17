@@ -1,3 +1,4 @@
+// Source/PluginProcessor.cpp
 #include "PluginProcessor.h"
 #include "GUI/PluginEditor.h"
 #include "GUI/ParamText.h"
@@ -32,6 +33,11 @@ BusCompressorProcessor::BusCompressorProcessor()
     outputTrimParam  = apvts.getRawParameterValue("outputTrim");
     osRealtimeParam  = apvts.getRawParameterValue("osRealtime");
     osRenderParam    = apvts.getRawParameterValue("osRender");
+    shapeModeParam   = apvts.getRawParameterValue("shapeMode");
+    envTimeParam     = apvts.getRawParameterValue("envTime");
+    depthParam       = apvts.getRawParameterValue("depth");
+    floorParam       = apvts.getRawParameterValue("floor");
+    quietParam       = apvts.getRawParameterValue("quiet");
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout BusCompressorProcessor::createParameterLayout() {
@@ -63,6 +69,29 @@ juce::AudioProcessorValueTreeState::ParameterLayout BusCompressorProcessor::crea
     params.push_back(std::make_unique<juce::AudioParameterFloat>("outputTrim", "Output Trim", -12.0f, 12.0f, 0.0f));
     params.push_back(std::make_unique<juce::AudioParameterChoice>("osRealtime", "Quality (RT)", juce::StringArray{"Off", "2x", "4x", "8x", "16x"}, 1));
     params.push_back(std::make_unique<juce::AudioParameterChoice>("osRender", "Quality (Render)", juce::StringArray{"Off", "2x", "4x", "8x", "16x"}, 3));
+
+    params.push_back(std::make_unique<juce::AudioParameterChoice>("shapeMode", "Mode", juce::StringArray{"Normal", "Shape"}, 0));
+    juce::NormalisableRange<float> envTimeRange(10.0f, 2000.0f, 0.1f);
+    envTimeRange.setSkewForCentre(200.0f);
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("envTime", "Envelope Time", envTimeRange, 200.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
+            return juce::String(static_cast<int>(std::round(v))) + " ms";
+        })));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("depth", "Depth",
+        juce::NormalisableRange<float>(0.0f, 40.0f, 0.1f), 12.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
+            return juce::String(gui::ParamText::db(v));
+        })));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("floor", "Floor",
+        juce::NormalisableRange<float>(-80.0f, -10.0f, 1.0f), -50.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
+            return juce::String(static_cast<int>(std::round(v))) + " dB";
+        })));
+    params.push_back(std::make_unique<juce::AudioParameterFloat>("quiet", "Quiet",
+        juce::NormalisableRange<float>(-24.0f, 24.0f, 0.1f), 0.0f,
+        juce::AudioParameterFloatAttributes().withStringFromValueFunction([](float v, int) {
+            return (v > 0.05f ? "+" : "") + juce::String(gui::ParamText::db(v));
+        })));
 
     return { params.begin(), params.end() };
 }
@@ -118,16 +147,11 @@ void BusCompressorProcessor::processBlock(juce::AudioBuffer<float>& buffer, juce
     bp.mix01            = mixParam->load(std::memory_order_relaxed) * 0.01f;
     bp.outputTrimDb     = outputTrimParam->load(std::memory_order_relaxed);
     bp.bypass           = bypassParam->load(std::memory_order_relaxed) > 0.5f;
-    bp.freezeWhenStopped = true;
-
-    if (auto* ph = getPlayHead()) {
-        if (auto pos = ph->getPosition()) {
-            bp.hostPlaying = pos->getIsPlaying();
-            if (auto ppq = pos->getPpqPosition()) { bp.hasHostPpq = true; bp.hostPpq = *ppq; }
-            if (auto bpm = pos->getBpm())         { bp.hostBpm = *bpm; }
-            if (auto ts = pos->getTimeSignature()) { bp.timeSigNum = ts->numerator; bp.timeSigDen = ts->denominator; }
-        }
-    }
+    bp.shapeMode        = shapeModeParam->load(std::memory_order_relaxed) > 0.5f;
+    bp.envTimeMs        = envTimeParam->load(std::memory_order_relaxed);
+    bp.depthDb          = depthParam->load(std::memory_order_relaxed);
+    bp.floorDb          = floorParam->load(std::memory_order_relaxed);
+    bp.quietDb          = quietParam->load(std::memory_order_relaxed);
 
     auto mainBus = getBusBuffer(buffer, true, 0);
     busChain.processBlock(mainBus,

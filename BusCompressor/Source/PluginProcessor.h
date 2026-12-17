@@ -1,3 +1,4 @@
+// Source/PluginProcessor.h
 #pragma once
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "DSP/BusChain.h"
@@ -35,9 +36,8 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
     juce::AudioProcessorValueTreeState apvts;
 
-    // Editor accessors
     dsp::EnvelopeController& getEnvelopeController() noexcept { return envelopeController; }
-    const dsp::EnvelopeEngine& getEnvelopeEngine() const noexcept { return busChain.getEnvelopeEngine(); }
+    const dsp::ShapeEnvelopeEngine& getShapeEngine() const noexcept { return busChain.getShapeEngine(); }
     const dsp::Meter& getInputMeter() const noexcept { return busChain.getInputMeter(); }
     const dsp::Meter& getOutputMeter() const noexcept { return busChain.getOutputMeter(); }
     const dsp::GainReductionMeter& getGrMeter() const noexcept { return busChain.getGrMeter(); }
@@ -70,6 +70,11 @@ private:
     std::atomic<float>* outputTrimParam  = nullptr;
     std::atomic<float>* osRealtimeParam  = nullptr;
     std::atomic<float>* osRenderParam    = nullptr;
+    std::atomic<float>* shapeModeParam   = nullptr;
+    std::atomic<float>* envTimeParam     = nullptr;
+    std::atomic<float>* depthParam       = nullptr;
+    std::atomic<float>* floorParam       = nullptr;
+    std::atomic<float>* quietParam       = nullptr;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR(BusCompressorProcessor)
 };

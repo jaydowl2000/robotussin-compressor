@@ -10,7 +10,7 @@ struct EditorLayout {
     RectF meterIn;
     RectF meterGr;
     RectF meterOut;
-    std::vector<RectF> knobCells; // 12 cells (6x2)
+    std::vector<RectF> knobCells; // 14 cells (7x2)
     RectF envelopePanel;
 };
 
@@ -28,7 +28,7 @@ public:
         const float headerH = 36.0f;
         l.header = { pad, pad, w - 2.0f * pad, headerH };
 
-        const float envH = std::max(180.0f, (h - headerH - 4.0f * pad) * 0.42f);
+        const float envH = std::max(175.0f, (h - headerH - 4.0f * pad) * 0.40f);
         const float midY = l.header.y + l.header.h + pad;
         const float midH = h - midY - envH - 2.0f * pad;
 
@@ -36,8 +36,7 @@ public:
         const float metersTotalW = 3.0f * meterW + 2.0f * pad;
         const float gridW = w - metersTotalW - 3.0f * pad;
 
-        // 6x2 knob grid
-        const int cols = 5, rows = 2;
+        const int cols = 7, rows = 2;
         const float cellW = gridW / static_cast<float>(cols);
         const float cellH = midH / static_cast<float>(rows);
         for (int r = 0; r < rows; ++r) {

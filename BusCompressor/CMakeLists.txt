@@ -38,6 +38,7 @@ enable_testing()
 
 add_executable(DspSanityTests Tests/DspSanityTests.cpp)
 target_include_directories(DspSanityTests PRIVATE Source)
+target_compile_definitions(DspSanityTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(DspSanityTests PRIVATE
     juce::juce_core
     juce::juce_events
@@ -46,13 +47,11 @@ target_link_libraries(DspSanityTests PRIVATE
     juce::juce_dsp
     juce::juce_data_structures
     juce::juce_recommended_config_flags)
-    target_compile_definitions(DspSanityTests PRIVATE
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0)
 add_test(NAME DspSanityTests COMMAND DspSanityTests)
 
 add_executable(GuiMathTests Tests/GuiMathTests.cpp)
 target_include_directories(GuiMathTests PRIVATE Source)
+target_compile_definitions(GuiMathTests PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
 target_link_libraries(GuiMathTests PRIVATE
     juce::juce_core
     juce::juce_events
@@ -61,7 +60,4 @@ target_link_libraries(GuiMathTests PRIVATE
     juce::juce_dsp
     juce::juce_data_structures
     juce::juce_recommended_config_flags)
-    target_compile_definitions(GuiMathTests PRIVATE
-    JUCE_WEB_BROWSER=0
-    JUCE_USE_CURL=0)
 add_test(NAME GuiMathTests COMMAND GuiMathTests)

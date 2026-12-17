@@ -19,13 +19,12 @@ struct BusChainParams {
     float  mix01             = 1.0f;
     float  outputTrimDb      = 0.0f;
     bool   bypass            = false;
-    bool   hostPlaying       = false;
-    bool   hasHostPpq        = false;
-    double hostPpq           = 0.0;
-    double hostBpm           = 120.0;
-    int    timeSigNum        = 4;
-    int    timeSigDen        = 4;
-    bool   freezeWhenStopped = true;
+    // Shape mode (drawn curve) and the quiet-sounds control
+    bool   shapeMode         = false;
+    float  envTimeMs         = 200.0f;
+    float  depthDb           = 12.0f;
+    float  floorDb           = -50.0f;
+    float  quietDb           = 0.0f;
 };
 
 class BusChain {
@@ -40,7 +39,6 @@ public:
         inputMeter.prepare(baseRate);
         outputMeter.prepare(baseRate);
         grMeter.prepare(baseRate);
-        envelopeEngine.prepare(baseRate);
 
         for (int s = 0; s < Oversampler::kNumFactors; ++s)
             cores[s].prepare(baseRate * mainOversampler.getFactor(s));
@@ -81,9 +79,10 @@ public:
             switchFadeSamples = switchFadeTotal;
         }
 
-        const EnvelopeSnapshot& envSnap = envelopeBuffer.acquire();
-        const double beatsPerSample = ((p.hostBpm > 10.0 && p.hostBpm < 400.0) ? p.hostBpm : 120.0)
-                                      / (60.0 * baseSampleRate);
+        // Latest drawn curve (lock-free), and its highest point, once per block.
+        const EnvelopeLaneData& laneNow = envelopeBuffer.acquire();
+        curLane = &laneNow;
+        curHoldY = ShapeEnvelopeEngine::highestY(laneNow);
         const float targetBypass = p.bypass ? 0.0f : 1.0f;
         const float trimLin = Detector::dbToGain(p.outputTrimDb);
         static constexpr int kSubBlock = 32;
@@ -98,19 +97,7 @@ public:
 
             for (int subOff = 0; subOff < n; subOff += kSubBlock) {
                 const int subN = std::min(kSubBlock, n - subOff);
-                const double subPpq = p.hostPpq + static_cast<double>(offset + subOff) * beatsPerSample;
-
-                envelopeEngine.advanceClock(subN, p.hostPlaying, p.hasHostPpq, subPpq,
-                                            p.hostBpm, p.timeSigNum, p.timeSigDen,
-                                            envSnap.loopBars, p.freezeWhenStopped);
-                envelopeEngine.updateSmoothed(envSnap);
-
-                BusChainParams subP = p;
-                if (envSnap.lanes[kEnvAttack].enabled)    subP.comp.attackMs    = envelopeEngine.getAttackMs();
-                if (envSnap.lanes[kEnvThreshold].enabled) subP.comp.thresholdDb = envelopeEngine.getThresholdDb();
-                if (envSnap.lanes[kEnvRatio].enabled)     subP.comp.ratio       = envelopeEngine.getRatio();
-                if (envSnap.lanes[kEnvRelease].enabled)   subP.comp.releaseSec  = envelopeEngine.getReleaseSec();
-                if (envSnap.lanes[kEnvMakeup].enabled)    subP.comp.makeupDb    = envelopeEngine.getMakeupDb();
+                const BusChainParams& subP = p;
 
                 auto* left  = chunkL + subOff;
                 auto* right = chunkR + subOff;
@@ -168,8 +155,8 @@ public:
     const GainReductionMeter& getGrMeter() const noexcept { return grMeter; }
     void resetClipIndicators() noexcept { inputMeter.resetClip(); outputMeter.resetClip(); }
 
-    TripleBuffer<EnvelopeSnapshot>& getEnvelopeTripleBuffer() noexcept { return envelopeBuffer; }
-    const EnvelopeEngine& getEnvelopeEngine() const noexcept { return envelopeEngine; }
+    TripleBuffer<EnvelopeLaneData>& getEnvelopeTripleBuffer() noexcept { return envelopeBuffer; }
+    const ShapeEnvelopeEngine& getShapeEngine() const noexcept { return cores[std::max(activeStage, 0)].getShapeEngine(); }
 
 private:
     float runStage(float* left, float* right, int n, int stage, const BusChainParams& p,
@@ -196,7 +183,10 @@ private:
         auto* osL = osMain.getChannelPointer(0);
         auto* osR = osMain.getChannelPointer(1);
 
-        const float maxGr = cores[stage].processBlock(osL, osR, osSamples, p.comp, osScL, osScR);
+        CompressorParams cp = p.comp;
+        cp.shapeMode = p.shapeMode; cp.envTimeMs = p.envTimeMs; cp.depthDb = p.depthDb;
+        cp.floorDb = p.floorDb;     cp.quietDb = p.quietDb;
+        const float maxGr = cores[stage].processBlock(osL, osR, osSamples, cp, osScL, osScR, curLane, curHoldY);
         Clipper::processBlock(osL, osR, osSamples, p.clipperOn);
 
         mainOversampler.processSamplesDown(stage, mainBlock);
@@ -212,8 +202,9 @@ private:
     Meter inputMeter;
     Meter outputMeter;
     GainReductionMeter grMeter;
-    TripleBuffer<EnvelopeSnapshot> envelopeBuffer;
-    EnvelopeEngine envelopeEngine;
+    TripleBuffer<EnvelopeLaneData> envelopeBuffer;
+    const EnvelopeLaneData* curLane = nullptr;
+    float curHoldY = 1.0f;
 
     juce::AudioBuffer<float> dryBuffer;
     juce::AudioBuffer<float> delayedDryBuffer;

@@ -6,108 +6,90 @@
 
 namespace dsp {
 
-// Message-thread & state-thread controller owning the master EnvelopeSnapshot.
-// Protected by juce::SpinLock (never acquired by the audio thread).
 class EnvelopeController {
 public:
-    explicit EnvelopeController(TripleBuffer<EnvelopeSnapshot>& targetBuffer) noexcept
-        : buffer(targetBuffer) {}
+    static constexpr float kMinGap = 0.002f;
 
-    void setLoopBars(int bars) noexcept {
-        const juce::SpinLock::ScopedLockType sl(lock);
-        master.loopBars = std::clamp(bars, 1, 16);
-        publishLocked();
+    explicit EnvelopeController(TripleBuffer<EnvelopeLaneData>& tb) : tripleBuffer(tb) {
+        resetToDefaults();
     }
 
-    void setLaneEnabled(int laneIdx, bool enabled) noexcept {
-        if (laneIdx < 0 || laneIdx >= kNumEnvLanes) return;
+    void setPoint(int idx, float fracPos, float value01, CurveShape curve) {
         const juce::SpinLock::ScopedLockType sl(lock);
-        master.lanes[laneIdx].enabled = enabled;
-        publishLocked();
+        if (idx < 0 || idx >= master.numPoints) return;
+        if (idx == 0) fracPos = 0.0f;
+        else if (idx == master.numPoints - 1) fracPos = 1.0f;
+        else {
+            const float lo = master.points[idx - 1].fracPos + kMinGap;
+            const float hi = master.points[idx + 1].fracPos - kMinGap;
+            fracPos = std::clamp(fracPos, lo, hi);
+        }
+        master.points[idx] = { fracPos, std::clamp(value01, 0.0f, 1.0f), curve };
+        publishMaster();
     }
 
-    void setLane(int laneIdx, const EnvelopeLaneData& data) noexcept {
-        if (laneIdx < 0 || laneIdx >= kNumEnvLanes) return;
+    int addPoint(float fracPos, float value01, CurveShape curve = CurveShape::Linear) {
         const juce::SpinLock::ScopedLockType sl(lock);
-        master.lanes[laneIdx] = data;
-        clampAndSortLane(master.lanes[laneIdx]);
-        publishLocked();
+        if (master.numPoints >= EnvelopeLaneData::kMaxPoints) return -1;
+        fracPos = std::clamp(fracPos, kMinGap, 1.0f - kMinGap);
+        int ins = master.numPoints - 1;
+        for (int i = 1; i < master.numPoints; ++i) {
+            if (fracPos < master.points[i].fracPos) { ins = i; break; }
+        }
+        const float lo = master.points[ins - 1].fracPos + kMinGap;
+        const float hi = master.points[ins].fracPos - kMinGap;
+        if (lo > hi) return -1;
+        fracPos = std::clamp(fracPos, lo, hi);
+
+        for (int i = master.numPoints; i > ins; --i)
+            master.points[i] = master.points[i - 1];
+        master.points[ins] = { fracPos, std::clamp(value01, 0.0f, 1.0f), curve };
+        ++master.numPoints;
+        publishMaster();
+        return ins;
     }
 
-    bool addPoint(int laneIdx, Breakpoint pt) noexcept {
-        if (laneIdx < 0 || laneIdx >= kNumEnvLanes) return false;
+    bool removePoint(int idx) {
         const juce::SpinLock::ScopedLockType sl(lock);
-        auto& lane = master.lanes[laneIdx];
-        if (lane.numPoints >= EnvelopeLaneData::kMaxPoints)
-            return false;
-        pt.fracPos = std::clamp(pt.fracPos, 0.0f, 1.0f);
-        pt.value01 = std::clamp(pt.value01, 0.0f, 1.0f);
-        lane.points[lane.numPoints++] = pt;
-        clampAndSortLane(lane);
-        publishLocked();
+        if (master.numPoints <= 2 || idx <= 0 || idx >= master.numPoints - 1) return false;
+        for (int i = idx; i < master.numPoints - 1; ++i)
+            master.points[i] = master.points[i + 1];
+        --master.numPoints;
+        publishMaster();
         return true;
     }
 
-    void setPoint(int laneIdx, int pointIdx, Breakpoint pt) noexcept {
-        if (laneIdx < 0 || laneIdx >= kNumEnvLanes) return;
+    void setLane(const EnvelopeLaneData& lane) {
         const juce::SpinLock::ScopedLockType sl(lock);
-        auto& lane = master.lanes[laneIdx];
-        if (pointIdx < 0 || pointIdx >= lane.numPoints) return;
-        pt.fracPos = std::clamp(pt.fracPos, 0.0f, 1.0f);
-        pt.value01 = std::clamp(pt.value01, 0.0f, 1.0f);
-        lane.points[pointIdx] = pt;
-        clampAndSortLane(lane);
-        publishLocked();
+        master = lane;
+        master.numPoints = std::clamp(master.numPoints, 2, EnvelopeLaneData::kMaxPoints);
+        master.points[0].fracPos = 0.0f;
+        master.points[master.numPoints - 1].fracPos = 1.0f;
+        publishMaster();
     }
 
-    void removePoint(int laneIdx, int pointIdx) noexcept {
-        if (laneIdx < 0 || laneIdx >= kNumEnvLanes) return;
+    void restoreMaster(const EnvelopeLaneData& lane) { setLane(lane); }
+
+    void resetToDefaults() {
         const juce::SpinLock::ScopedLockType sl(lock);
-        auto& lane = master.lanes[laneIdx];
-        if (pointIdx < 0 || pointIdx >= lane.numPoints) return;
-        for (int i = pointIdx; i < lane.numPoints - 1; ++i)
-            lane.points[i] = lane.points[i + 1];
-        --lane.numPoints;
-        publishLocked();
+        master = EnvelopeLaneData{};
+        publishMaster();
     }
 
-    EnvelopeSnapshot getMasterCopy() const noexcept {
+    EnvelopeLaneData getMasterCopy() const {
         const juce::SpinLock::ScopedLockType sl(lock);
         return master;
     }
 
-    void restoreMaster(const EnvelopeSnapshot& snap) noexcept {
-        const juce::SpinLock::ScopedLockType sl(lock);
-        master = snap;
-        master.loopBars = std::clamp(master.loopBars, 1, 16);
-        for (auto& lane : master.lanes)
-            clampAndSortLane(lane);
-        publishLocked();
-    }
-
-    void resetToDefaults() noexcept {
-        restoreMaster(EnvelopeSnapshot{});
-    }
-
 private:
-    void publishLocked() noexcept {
-        buffer.getWriteBuffer() = master;
-        buffer.publish();
+    void publishMaster() {
+        tripleBuffer.getWriteBuffer() = master;
+        tripleBuffer.publish();
     }
 
-    static void clampAndSortLane(EnvelopeLaneData& lane) noexcept {
-        lane.numPoints = std::clamp(lane.numPoints, 0, EnvelopeLaneData::kMaxPoints);
-        for (int i = 0; i < lane.numPoints; ++i) {
-            lane.points[i].fracPos = std::clamp(lane.points[i].fracPos, 0.0f, 1.0f);
-            lane.points[i].value01 = std::clamp(lane.points[i].value01, 0.0f, 1.0f);
-        }
-        std::sort(lane.points.begin(), lane.points.begin() + lane.numPoints,
-                  [](const Breakpoint& a, const Breakpoint& b) { return a.fracPos < b.fracPos; });
-    }
-
-    mutable juce::SpinLock lock;
-    TripleBuffer<EnvelopeSnapshot>& buffer;
-    EnvelopeSnapshot master {};
+    TripleBuffer<EnvelopeLaneData>& tripleBuffer;
+    juce::SpinLock lock;
+    EnvelopeLaneData master;
 };
 
 } // namespace dsp

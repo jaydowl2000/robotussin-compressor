@@ -15,7 +15,10 @@ struct PointF {
     float x = 0.0f, y = 0.0f;
 };
 
-enum class GridSnap { Off = 0, Bar = 1, Quarter = 2, Eighth = 3, Sixteenth = 4 };
+struct AxisTick {
+    float norm01 = 0.0f;
+    std::string label;
+};
 
 class EnvelopeGeometry {
 public:
@@ -27,7 +30,7 @@ public:
 
     static void fromPixel(PointF p, const RectF& r, float& outFracPos, float& outValue01) noexcept {
         outFracPos = (r.w > 0.0f) ? std::clamp((p.x - r.x) / r.w, 0.0f, 1.0f) : 0.0f;
-        outValue01 = (r.h > 0.0f) ? std::clamp(1.0f - (p.y - r.y) / r.h, 0.0f, 1.0f) : 0.5f;
+        outValue01 = (r.h > 0.0f) ? std::clamp(1.0f - (p.y - r.y) / r.h, 0.0f, 1.0f) : 1.0f;
     }
 
     static int hitTestPoint(PointF cursor, const std::vector<PointF>& pts, float radiusPx) noexcept {
@@ -46,74 +49,53 @@ public:
         return bestIdx;
     }
 
-    static int findNearestSegment(PointF cursor, const std::vector<PointF>& pts, float maxDistPx) noexcept {
-        int bestSeg = -1;
-        float bestDist = maxDistPx;
-        for (int i = 0; i + 1 < static_cast<int>(pts.size()); ++i) {
-            const float d = distToSegment(cursor, pts[i], pts[i + 1]);
-            if (d <= bestDist) {
-                bestDist = d;
-                bestSeg = i;
-            }
+    // Ticks are placed at "nice" multiples; the axis END is always labelled with its true value.
+    // A multiple closer to the end than 35% of a step is skipped so labels never crowd.
+    static std::vector<AxisTick> makeTimeTicks(float envTimeMs) {
+        const float total = std::max(10.0f, envTimeMs);
+        const float step = niceStep(total / 4.0f);
+        std::vector<AxisTick> ticks;
+        for (int i = 0; i == 0 || static_cast<float>(i) * step < total - 0.35f * step; ++i) {
+            const float t = static_cast<float>(i) * step;
+            char buf[24];
+            std::snprintf(buf, sizeof(buf), "%.0f ms", t);
+            ticks.push_back({ t / total, std::string(buf) });
         }
-        return bestSeg;
+        char buf[24];
+        std::snprintf(buf, sizeof(buf), "%.0f ms", total);
+        ticks.push_back({ 1.0f, std::string(buf) });
+        return ticks;
     }
 
-    static float snapFrac(float fracPos, int loopBars, int timeSigNum, int timeSigDen, GridSnap snap) noexcept {
-        if (snap == GridSnap::Off || loopBars <= 0)
-            return std::clamp(fracPos, 0.0f, 1.0f);
-
-        const float beatsPerBar = (timeSigNum > 0 && timeSigDen > 0)
-            ? static_cast<float>(timeSigNum) * (4.0f / static_cast<float>(timeSigDen))
-            : 4.0f;
-        const float loopBeats = static_cast<float>(loopBars) * beatsPerBar;
-
-        float totalSteps = static_cast<float>(loopBars);
-        if (snap == GridSnap::Quarter)        totalSteps = loopBeats * 1.0f;
-        else if (snap == GridSnap::Eighth)    totalSteps = loopBeats * 2.0f;
-        else if (snap == GridSnap::Sixteenth) totalSteps = loopBeats * 4.0f;
-
-        const float snapped = std::round(std::clamp(fracPos, 0.0f, 1.0f) * totalSteps) / totalSteps;
-        return std::clamp(snapped, 0.0f, 1.0f);
-    }
-
-    static std::string formatBarBeat(float fracPos, int loopBars, int timeSigNum, int timeSigDen) {
-        if (fracPos >= 1.0f - 1e-4f)
-            return "end";
-
-        const float beatsPerBar = (timeSigNum > 0 && timeSigDen > 0)
-            ? static_cast<float>(timeSigNum) * (4.0f / static_cast<float>(timeSigDen))
-            : 4.0f;
-        const float rawBeats = std::clamp(fracPos, 0.0f, 1.0f) * static_cast<float>(loopBars) * beatsPerBar;
-        const float roundedBeats = std::round(rawBeats * 10.0f) / 10.0f;
-
-        int bar = static_cast<int>(std::floor(roundedBeats / beatsPerBar)) + 1;
-        float beatInBar = std::fmod(roundedBeats, beatsPerBar) + 1.0f;
-        if (beatInBar >= beatsPerBar + 1.0f - 0.05f) {
-            ++bar;
-            beatInBar = 1.0f;
+    // norm01: 1 = 0 dB (top), 0 = -depth (bottom)
+    static std::vector<AxisTick> makeDbTicks(float depthDb) {
+        const float d = std::max(0.1f, depthDb);
+        const float step = niceStep(std::max(1.0f, d) / 4.0f);
+        std::vector<AxisTick> ticks;
+        for (int i = 0; i == 0 || static_cast<float>(i) * step < d - 0.35f * step; ++i) { // the 0 dB tick is always present
+            const float v = static_cast<float>(i) * step;
+            ticks.push_back({ std::clamp(1.0f - v / d, 0.0f, 1.0f), dbLabel(v) });
         }
-        if (bar > loopBars)
-            return "end";
-
-        char buf[32];
-        const float fracPart = std::abs(beatInBar - std::round(beatInBar));
-        if (fracPart < 0.05f)
-            std::snprintf(buf, sizeof(buf), "%d|%d", bar, static_cast<int>(std::round(beatInBar)));
-        else
-            std::snprintf(buf, sizeof(buf), "%d|%.1f", bar, beatInBar);
-        return std::string(buf);
+        ticks.push_back({ 0.0f, dbLabel(d) });
+        return ticks;
     }
 
 private:
-    static float distToSegment(PointF p, PointF a, PointF b) noexcept {
-        const float vx = b.x - a.x, vy = b.y - a.y;
-        const float wx = p.x - a.x, wy = p.y - a.y;
-        const float len2 = vx * vx + vy * vy;
-        const float t = (len2 > 1e-6f) ? std::clamp((wx * vx + wy * vy) / len2, 0.0f, 1.0f) : 0.0f;
-        const float dx = p.x - (a.x + t * vx);
-        const float dy = p.y - (a.y + t * vy);
-        return std::sqrt(dx * dx + dy * dy);
+    static float niceStep(float rawStep) noexcept {
+        const float mag = std::pow(10.0f, std::floor(std::log10(std::max(rawStep, 1e-3f))));
+        const float norm = rawStep / mag;
+        if (norm > 5.0f) return 10.0f * mag;
+        if (norm > 2.0f) return 5.0f * mag;
+        if (norm > 1.0f) return 2.0f * mag;
+        return mag;
+    }
+
+    static std::string dbLabel(float v) {
+        char buf[24];
+        if (v < 0.05f)                                   std::snprintf(buf, sizeof(buf), "0 dB");
+        else if (std::fabs(v - std::round(v)) < 0.05f)   std::snprintf(buf, sizeof(buf), "-%.0f dB", v);
+        else                                             std::snprintf(buf, sizeof(buf), "-%.1f dB", v);
+        return std::string(buf);
     }
 };
 

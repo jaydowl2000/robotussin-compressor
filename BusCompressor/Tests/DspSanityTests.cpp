@@ -56,6 +56,106 @@ static void runStabilityTest(double sr, const char* label) {
     CHECK((maxGr - minGr) < 0.01f, label);
 }
 
+#include <cstdio>
+namespace newenv {
+using namespace dsp;
+static const double SR=44100;
+static float rmsDb(const float* x,int a,int b){ double s=0; for(int i=a;i<b;++i) s+=x[i]*x[i]; return 10.f*std::log10((float)(s/(b-a))+1e-20f); }
+// run: input sine of amplitude dB per sample range, return output channel 0
+static std::vector<float> run(BusChain& bc, BusChainParams p, const std::vector<float>& ampDb, int block=512){
+  int n=(int)ampDb.size(); std::vector<float> out(n);
+  for(int s=0;s<n;s+=block){ int m=std::min(block,n-s); juce::AudioBuffer<float> b(2,m);
+    for(int i=0;i<m;++i){ float a=std::pow(10.f,ampDb[s+i]/20.f); float v=a*(float)std::sin(6.2831853*1000.0*(s+i)/SR); b.setSample(0,i,v); b.setSample(1,i,v);}    
+    bc.processBlock(b,nullptr,nullptr,p); for(int i=0;i<m;++i) out[s+i]=b.getSample(0,i);} return out; }
+static void setLane(BusChain& bc, const EnvelopeLaneData& l){ bc.getEnvelopeTripleBuffer().getWriteBuffer()=l; bc.getEnvelopeTripleBuffer().publish(); }
+
+static void shapeAndQuiet() {
+  for(int stage : {0,2}){
+    std::printf("=== stage %d\n",stage);
+    // ---- Quiet end to end
+    { BusChain bc; bc.prepare(SR,512); BusChainParams p; p.osStage=stage; p.comp.thresholdDb=0; p.comp.ratio=2; p.comp.makeupDb=0;
+      p.floorDb=-40; p.quietDb=12;
+      std::vector<float> in(44100,-60.f); auto o=run(bc,p,in);
+      double si=0; for(int i=30000;i<44000;++i){ double v=std::pow(10.0,-60/20.0)*std::sin(6.2831853*1000.0*i/SR); si+=v*v;} float inDb=10*std::log10(si/14000);
+      float gain=rmsDb(o.data(),30000,44000)-inDb; std::printf("  quiet -60 dB gain %.2f dB\n",gain);
+      CHECK(std::fabs(gain-12.f)<1.0f,"quiet +12: -60 dB sine raised by 12 dB +/-1");
+      BusChain bc2; bc2.prepare(SR,512); std::vector<float> in2(44100,-20.f); auto o2=run(bc2,p,in2);
+      double s2=0; for(int i=30000;i<44000;++i){ double v=std::pow(10.0,-20/20.0)*std::sin(6.2831853*1000.0*i/SR); s2+=v*v;} float in2Db=10*std::log10(s2/14000);
+      float g2=rmsDb(o2.data(),30000,44000)-in2Db; std::printf("  quiet -20 dB gain %.2f dB\n",g2);
+      CHECK(std::fabs(g2)<0.3f,"quiet: -20 dB sine unchanged +/-0.3");
+      p.quietDb=-12; BusChain bc3; bc3.prepare(SR,512); auto o3=run(bc3,p,in); float g3=rmsDb(o3.data(),30000,44000)-inDb; std::printf("  quiet -12 gain %.2f dB\n",g3);
+      CHECK(std::fabs(g3+12.f)<1.0f,"quiet -12: -60 dB sine lowered by 12 dB +/-1");
+    }
+    // ---- Shape end to end: curve (0,1) (0.5,0.25) (1,1), depth 12, time 400 ms; thr -20; input -6 dB burst
+    { BusChain bc; bc.prepare(SR,512); EnvelopeLaneData l; l.numPoints=3; l.points[0]={0.f,1.f,CurveShape::Linear}; l.points[1]={0.5f,0.25f,CurveShape::Linear}; l.points[2]={1.f,1.f,CurveShape::Linear}; setLane(bc,l);
+      BusChainParams p; p.osStage=stage; p.shapeMode=true; p.envTimeMs=400; p.depthDb=12; p.comp.thresholdDb=-20; p.comp.makeupDb=0; p.comp.autoMakeup=true; p.floorDb=-50; p.quietDb=0;
+      int total=44100; std::vector<float> in(total,-80.f); int on=4410, len=(int)(0.2*SR); // burst shorter than env: 200 ms
+      for(int i=on;i<on+len;++i) in[i]=-6.f; auto o=run(bc,p,in);
+      auto g=[&](double ms){ int c=on+(int)(ms*SR/1000.0); int a=c-220,b=c+220; double si=0; for(int i=a;i<b;++i){ double v=std::pow(10.0,-6/20.0)*std::sin(6.2831853*1000.0*i/SR); si+=v*v;} return rmsDb(o.data(),a,b)-10*std::log10(si/(b-a)); };
+      float g0=g(5),g100=g(100),g190=g(190); std::printf("  shape gain @5ms %.2f @100ms %.2f @190ms %.2f dB (curve: 0 -> -9 at 200ms)\n",g0,g100,g190);
+      CHECK(std::fabs(g100-(-4.5f))<0.6f,"shape: at 25% of the curve (100 ms) output is -4.5 dB +/-0.6");
+      CHECK(std::fabs(g190-(-8.55f))<0.7f,"shape: at 47.5% of the curve (190 ms) output is -8.55 dB +/-0.7");
+      CHECK(g0>-2.5f,"shape: start of curve near 0 dB");
+            // finish-the-curve: burst ended at 200 ms, curve (400 ms) must keep going and come back to unity
+      }
+    // ---- Finish the curve: burst 200 ms at -6 dB, then a -30 dB tone (below threshold) continues; curve (400 ms) must keep playing
+    { BusChain bc; bc.prepare(SR,512); EnvelopeLaneData l; l.numPoints=3; l.points[0]={0.f,1.f,CurveShape::Linear}; l.points[1]={0.5f,0.25f,CurveShape::Linear}; l.points[2]={1.f,1.f,CurveShape::Linear}; setLane(bc,l);
+      BusChainParams p; p.osStage=stage; p.shapeMode=true; p.envTimeMs=400; p.depthDb=12; p.comp.thresholdDb=-20; p.comp.makeupDb=0; p.comp.autoMakeup=false; p.floorDb=-80; p.quietDb=0;
+      int on=4410,len=(int)(0.2*SR); std::vector<float> in(44100,-30.f); for(int i=on;i<on+len;++i) in[i]=-6.f; auto o=run(bc,p,in);
+      auto g=[&](double ms){ int c=on+(int)(ms*SR/1000.0); int a=c-220,b=c+220; double si=0; for(int i=a;i<b;++i){ double lv=(i<on+len)?-6:-30; double v=std::pow(10.0,lv/20.0)*std::sin(6.2831853*1000.0*i/SR); si+=v*v;} return rmsDb(o.data(),a,b)-10*std::log10(si/(b-a)); };
+      float g300=g(300),g380=g(380),g600=g(600); std::printf("  finish-curve gain @300ms %.2f (exp -4.5) @380ms %.2f (exp -0.9) @600ms %.2f (exp 0)\n",g300,g380,g600);
+      CHECK(std::fabs(g300+4.5f)<0.8f,"finish the curve: burst ended at 200 ms but curve keeps going (-4.5 dB at 300 ms)");
+      CHECK(std::fabs(g380+0.9f)<0.8f,"finish the curve: -0.9 dB at 380 ms");
+      CHECK(std::fabs(g600)<0.3f,"finish the curve: back to unity after the curve ends");
+    }
+    // ---- Hold: long burst, curve 100 ms, must hold at highest y (1.0 here -> 0 dB if curve peaks at 1)
+    { BusChain bc; bc.prepare(SR,512); EnvelopeLaneData l; l.numPoints=3; l.points[0]={0.f,0.5f,CurveShape::Linear}; l.points[1]={0.4f,0.8f,CurveShape::Linear}; l.points[2]={1.f,0.3f,CurveShape::Linear}; setLane(bc,l);
+      BusChainParams p; p.osStage=stage; p.shapeMode=true; p.envTimeMs=100; p.depthDb=20; p.comp.thresholdDb=-20; p.comp.autoMakeup=false; p.comp.makeupDb=0;
+      std::vector<float> in(44100,-80.f); for(int i=4410;i<4410+22050;++i) in[i]=-6.f; auto o=run(bc,p,in);
+      int a=4410+(int)(0.30*SR), b=a+4410; double si=0; for(int i=a;i<b;++i){ double v=std::pow(10.0,-6/20.0)*std::sin(6.2831853*1000.0*i/SR); si+=v*v;} float gh=rmsDb(o.data(),a,b)-10*std::log10(si/(b-a));
+      float expect=-20.f*(1.f-0.8f); std::printf("  hold gain %.2f dB, expected %.2f\n",gh,expect);
+      CHECK(std::fabs(gh-expect)<0.6f,"shape: held at the loudest curve point while still above threshold");
+      int a2=4410+22050+(int)(0.15*SR); float gAfter=rmsDb(o.data(),a2,a2+2205); std::printf("  after burst end level %.1f dB (silence)\n",gAfter);
+    }
+    // ---- Normal mode with shape engine present stays untouched; switching mid-stream: no big jump
+    { BusChain bc; bc.prepare(SR,512); BusChainParams p; p.osStage=stage; p.comp.thresholdDb=-20; p.comp.ratio=4;
+      std::vector<float> in(44100,-20.f); auto o1=run(bc,p,std::vector<float>(in.begin(),in.begin()+22050));
+      p.shapeMode=true; p.envTimeMs=200; p.depthDb=12; auto o2=run(bc,p,std::vector<float>(in.begin(),in.begin()+22050));
+      float maxStep=0; float prev=o1.back(); for(float v:o2){ maxStep=std::max(maxStep,std::fabs(v-prev)); prev=v; }
+      std::printf("  mode switch max sample step %.4f\n",maxStep);
+      CHECK(maxStep<0.2f,"switching Normal->Shape mid-stream: no click (step < 0.2)");
+    }
+    // ---- NaN recovery
+    { BusChain bc; bc.prepare(SR,512); BusChainParams p; p.osStage=stage; p.shapeMode=true; p.quietDb=6;
+      juce::AudioBuffer<float> b(2,512); for(int i=0;i<512;++i){ b.setSample(0,i,NAN); b.setSample(1,i,INFINITY);} bc.processBlock(b,nullptr,nullptr,p);
+      std::vector<float> in(8192,-20.f); auto o=run(bc,p,in); bool ok=true; for(size_t i=512;i<o.size();++i) if(!std::isfinite(o[i])) ok=false; // first block flushes the oversampler filters (same as the verified build)
+      CHECK(ok,"shape+quiet: NaN/Inf input recovers to finite output"); }
+  }
+}
+
+static void controllerAndState() {
+  BusChain bc; bc.prepare(44100,512); EnvelopeController ctl(bc.getEnvelopeTripleBuffer());
+  auto m=ctl.getMasterCopy(); CHECK(m.numPoints==3,"default curve has 3 points");
+  CHECK(std::fabs(m.points[1].value01-0.35f)<1e-6f,"default dip is 0.35");
+  // add points too close to neighbours are refused / spaced
+  int n0=ctl.getMasterCopy().numPoints; ctl.addPoint(0.3005f,0.5f); auto a=ctl.getMasterCopy();
+  bool spaced=true; for(int i=1;i<a.numPoints;++i) if(a.points[i].fracPos-a.points[i-1].fracPos<0.002f-1e-6f) spaced=false;
+  CHECK(spaced,"addPoint keeps a minimum gap to both neighbours");
+  CHECK(a.numPoints==n0||a.numPoints==n0+1,"addPoint add/refuse is consistent");
+  // fill to max
+  for(int i=0;i<200;++i) ctl.addPoint(0.01f+0.0045f*i,0.5f); CHECK(ctl.getMasterCopy().numPoints<=EnvelopeLaneData::kMaxPoints,"never exceeds 64 points");
+  // publishes to audio thread
+  EnvelopeLaneData l; l.numPoints=2; l.points[0]={0.f,1.f,CurveShape::Linear}; l.points[1]={1.f,0.2f,CurveShape::Linear}; ctl.setLane(l);
+  const auto& seen=bc.getEnvelopeTripleBuffer().acquire(); CHECK(seen.numPoints==2,"published lane reaches the audio thread");
+  // serialization round trip
+  juce::ValueTree t("PARAMS"); t.addChild(envelopeToValueTree(ctl.getMasterCopy()),-1,nullptr);
+  ctl.resetToDefaults(); CHECK(ctl.getMasterCopy().numPoints==3,"reset to defaults");
+  restoreEnvelopesFromStateTree(t,ctl); auto r=ctl.getMasterCopy();
+  CHECK(r.numPoints==2 && std::fabs(r.points[1].value01-0.2f)<1e-5f,"state round trip restores the drawn curve");
+  juce::ValueTree empty("PARAMS"); restoreEnvelopesFromStateTree(empty,ctl); CHECK(ctl.getMasterCopy().numPoints==3,"state without envelope -> default curve");
+}
+} // namespace newenv
+
 int main() {
     const float ratios[] = { 2.0f, 4.0f, 10.0f };
     const float expectedFF[] = { 5.0f, 7.5f, 9.0f };
@@ -615,228 +715,11 @@ int main() {
         CHECK(!torn && !backwards, "1M TripleBuffer snapshots: zero tearing, monotonic seq");
     }
 
-    std::cout << "\n=== 21. Envelope Curves (Linear & Exponential in fracPos 0..1) ===\n";
-    {
-        dsp::EnvelopeLaneData lin;
-        lin.numPoints = 2;
-        lin.points[0] = { 0.0f, 0.2f, dsp::CurveShape::Linear };
-        lin.points[1] = { 1.0f, 0.8f, dsp::CurveShape::Linear };
-        CHECK(std::abs(dsp::EnvelopeEngine::evaluateLane01(lin, 0.0f) - 0.2f) < 1e-5f, "Linear frac 0 = 0.2");
-        CHECK(std::abs(dsp::EnvelopeEngine::evaluateLane01(lin, 0.5f) - 0.5f) < 1e-5f, "Linear frac 0.5 = 0.5");
-        CHECK(std::abs(dsp::EnvelopeEngine::evaluateLane01(lin, 1.0f) - 0.8f) < 1e-5f, "Linear frac 1 = 0.8");
+    std::cout << "\n=== 21. Shape mode + Quiet control, end to end (1x and 4x) ===\n";
+    newenv::shapeAndQuiet();
 
-        dsp::EnvelopeLaneData expLane;
-        expLane.numPoints = 2;
-        expLane.points[0] = { 0.0f, 0.0f, dsp::CurveShape::Exponential };
-        expLane.points[1] = { 1.0f, 1.0f, dsp::CurveShape::Linear };
-        CHECK(std::abs(dsp::EnvelopeEngine::evaluateLane01(expLane, 0.5f) - 0.25f) < 1e-5f, "Exponential midpoint = 0.25");
-    }
-
-    std::cout << "\n=== 22. Loop Wrap (1/2/4/8/16 bars @ PPQ 17.5, 4/4) ===\n";
-    {
-        const int bars[] = { 1, 2, 4, 8, 16 };
-        const float expected[] = { 1.5f, 1.5f, 1.5f, 17.5f, 17.5f };
-        for (int i = 0; i < 5; ++i) {
-            dsp::EnvelopeEngine env;
-            env.prepare(sr);
-            env.advanceClock(32, true, true, 17.5, 120.0, 4, 4, bars[i]);
-            CHECK(std::abs(env.getPlayheadBeat() - expected[i]) < 1e-4f, "Loop wrap matches expected beat");
-        }
-    }
-
-    std::cout << "\n=== 23. PPQ Jump Smoothing (< 2.5 dB per 32-sample sub-block) ===\n";
-    {
-        dsp::EnvelopeEngine env;
-        env.prepare(sr);
-        dsp::EnvelopeSnapshot snap;
-        snap.lanes[dsp::kEnvMakeup].enabled = true;
-        snap.lanes[dsp::kEnvMakeup].numPoints = 2;
-        snap.lanes[dsp::kEnvMakeup].points[0] = { 0.0f, 0.0f, dsp::CurveShape::Linear };
-        snap.lanes[dsp::kEnvMakeup].points[1] = { 1.0f, 1.0f, dsp::CurveShape::Linear };
-        env.advanceClock(32, true, true, 0.0, 120.0, 4, 4, 4);
-        env.updateSmoothed(snap);
-        float prev = env.getMakeupDb();
-        env.advanceClock(32, true, true, 14.5, 120.0, 4, 4, 4);
-        env.updateSmoothed(snap);
-        float step = std::abs(env.getMakeupDb() - prev);
-        std::cout << "PPQ jump 0->14.5 sub-block step: " << step << " dB\n";
-        CHECK(step < 2.5f, "Smoothed step < 2.5 dB");
-    }
-
-    std::cout << "\n=== 24. Log-Mapping Endpoints & Midpoints ===\n";
-    {
-        dsp::EnvelopeEngine env;
-        env.prepare(sr);
-        dsp::EnvelopeSnapshot snap;
-        for (int l : { dsp::kEnvAttack, dsp::kEnvRelease, dsp::kEnvRatio }) {
-            snap.lanes[l].enabled = true;
-            snap.lanes[l].numPoints = 2;
-            snap.lanes[l].points[0] = { 0.0f, 0.0f, dsp::CurveShape::Linear };
-            snap.lanes[l].points[1] = { 1.0f, 1.0f, dsp::CurveShape::Linear };
-        }
-        env.advanceClock(32, true, true, 8.0, 120.0, 4, 4, 4);
-        env.updateSmoothed(snap);
-        CHECK(std::abs(env.getAttackMs() - 1.732f) < 0.05f, "Attack midpoint ~1.73 ms");
-        CHECK(std::abs(env.getReleaseSec() - 0.346f) < 0.02f, "Release midpoint ~0.346 s");
-        CHECK(std::abs(env.getRatio() - 4.472f) < 0.05f, "Ratio midpoint ~4.47:1");
-    }
-
-    std::cout << "\n=== 25. Internal Clock (120 BPM for 1 s = 2.0 beats) ===\n";
-    {
-        dsp::EnvelopeEngine env;
-        env.prepare(sr);
-        env.advanceClock(static_cast<int>(sr), false, false, 0.0, 120.0, 4, 4, 4, false);
-        CHECK(std::abs(env.getPlayheadBeat() - 2.0f) < 0.01f, "Internal clock 120 BPM 1 s = 2.0 beats");
-    }
-
-    std::cout << "\n=== 26. Ratio Sweep (2->10 over 1 s, Held 2 s, DC & 1 kHz Ripple < 0.05 dB) ===\n";
-    {
-        for (bool isSine : { false, true }) {
-            dsp::BusChain chain;
-            chain.prepare(sr, 512);
-            auto& wb = chain.getEnvelopeTripleBuffer().getWriteBuffer();
-            wb.loopBars = 4;
-            wb.lanes[dsp::kEnvAttack].enabled = true;
-            wb.lanes[dsp::kEnvAttack].numPoints = 2;
-            wb.lanes[dsp::kEnvAttack].points[0] = { 0.0f, 0.0f, dsp::CurveShape::Linear };
-            wb.lanes[dsp::kEnvAttack].points[1] = { 1.0f, 0.0f, dsp::CurveShape::Linear };
-            wb.lanes[dsp::kEnvRatio].enabled = true;
-            wb.lanes[dsp::kEnvRatio].numPoints = 2;
-            wb.lanes[dsp::kEnvRatio].points[0] = { 0.0f, 0.0f, dsp::CurveShape::Linear };
-            wb.lanes[dsp::kEnvRatio].points[1] = { 0.125f, 1.0f, dsp::CurveShape::Linear };
-            chain.getEnvelopeTripleBuffer().publish();
-
-            dsp::BusChainParams bp;
-            bp.comp.thresholdDb = -20.0f;
-            bp.hostPlaying = true;
-            bp.hasHostPpq = true;
-            bp.hostBpm = 120.0;
-
-            float minY = 10.0f, maxY = -10.0f;
-            float prevSweepPeak = 10.0f;
-            bool anyReversal = false;
-            int sampleIdx = 0;
-            const int totalBlocks = static_cast<int>(3.0 * sr / 512.0);
-            const int measStartBlock = static_cast<int>(2.0 * sr / 512.0);
-            const int sweepEndBlock = static_cast<int>(1.0 * sr / 512.0);
-
-            for (int b = 0; b < totalBlocks; ++b) {
-                juce::AudioBuffer<float> buf(2, 512);
-                for (int i = 0; i < 512; ++i) {
-                    float s = isSine ? 0.5f * std::sin(2.0 * 3.14159265358979323846 * 1000.0 * sampleIdx / sr) : 0.5f;
-                    buf.setSample(0, i, s);
-                    buf.setSample(1, i, s);
-                    ++sampleIdx;
-                }
-                bp.hostPpq = (sampleIdx - 512) * 120.0 / (60.0 * sr);
-                chain.processBlock(buf, nullptr, nullptr, bp);
-                float pk = buf.getMagnitude(0, 0, 512);
-                if (b > 4 && b < sweepEndBlock) {
-                    if (pk > prevSweepPeak + 1e-4f) anyReversal = true;
-                    prevSweepPeak = pk;
-                }
-                if (b >= measStartBlock) {
-                    minY = std::min(minY, pk);
-                    maxY = std::max(maxY, pk);
-                }
-            }
-            float rippleDb = 20.0f * std::log10(std::max(1e-6f, maxY / std::max(1e-6f, minY)));
-            std::cout << (isSine ? "1 kHz" : "DC") << " held ripple: " << rippleDb << " dB\n";
-            CHECK(!anyReversal, "No direction reversals during ratio sweep");
-            CHECK(rippleDb < 0.05f, "Held ratio sweep ripple < 0.05 dB");
-        }
-    }
-
-    std::cout << "\n=== 27. ValueTree Serialization Round-Trip ===\n";
-    {
-        dsp::EnvelopeSnapshot orig;
-        orig.loopBars = 8;
-        orig.lanes[0].enabled = true;
-        orig.lanes[0].numPoints = 2;
-        orig.lanes[0].points[0] = { 0.0f, 0.1f, dsp::CurveShape::Exponential };
-        orig.lanes[0].points[1] = { 0.25f, 0.9f, dsp::CurveShape::Linear };
-        orig.lanes[2].enabled = true;
-        orig.lanes[4].enabled = true;
-
-        auto tree = dsp::envelopeToValueTree(orig);
-        dsp::EnvelopeSnapshot restored;
-        dsp::envelopeFromValueTree(tree, restored);
-        CHECK(restored.loopBars == 8 && restored.lanes[0].enabled && restored.lanes[2].enabled && restored.lanes[4].enabled,
-              "ValueTree round-trip preserves loopBars and enables");
-        CHECK(std::abs(restored.lanes[0].points[0].value01 - 0.1f) < 1e-5f &&
-              restored.lanes[0].points[0].curve == dsp::CurveShape::Exponential,
-              "ValueTree round-trip preserves points and curve");
-    }
-
-    std::cout << "\n=== 22b. Time Signatures (3/4, 6/8, 7/8) Reach ~1.0 at Loop End ===\n";
-    {
-        const std::pair<int, int> sigs[] = { {3, 4}, {6, 8}, {7, 8} };
-        for (auto [num, den] : sigs) {
-            dsp::EnvelopeEngine env;
-            env.prepare(sr);
-            dsp::EnvelopeSnapshot snap;
-            snap.loopBars = 4;
-            snap.lanes[dsp::kEnvMakeup].enabled = true;
-            snap.lanes[dsp::kEnvMakeup].numPoints = 2;
-            snap.lanes[dsp::kEnvMakeup].points[0] = { 0.0f, 0.0f, dsp::CurveShape::Linear };
-            snap.lanes[dsp::kEnvMakeup].points[1] = { 1.0f, 1.0f, dsp::CurveShape::Linear };
-
-            const double beatsPerBar = static_cast<double>(num) * (4.0 / static_cast<double>(den));
-            const double endPpq = beatsPerBar * 4.0 - 0.001;
-            for (int k = 0; k < 200; ++k) {
-                env.advanceClock(32, true, true, endPpq, 120.0, num, den, 4);
-                env.updateSmoothed(snap);
-            }
-            float val = env.getMakeupDb() / 40.0f;
-            std::cout << num << "/" << den << " loop end normalised: " << val << "\n";
-            CHECK(val > 0.99f, "Reaches ~1.0 at end of loop in non-4/4 time signatures");
-        }
-    }
-
-    std::cout << "\n=== 28. EnvelopeController: Sorting, Clamping, 64-Point Limit & setLoopBars ===\n";
-    {
-        dsp::TripleBuffer<dsp::EnvelopeSnapshot> tb;
-        dsp::EnvelopeController ctrl(tb);
-        ctrl.setLoopBars(2);
-        for (int i = 0; i < 70; ++i)
-            ctrl.addPoint(dsp::kEnvThreshold, { 1.5f - 0.03f * i, 1.5f, dsp::CurveShape::Linear });
-        ctrl.setLoopBars(8);
-        const auto copy = ctrl.getMasterCopy();
-        const auto& lane = copy.lanes[dsp::kEnvThreshold];
-        CHECK(lane.numPoints == 64, "Enforces 64-point limit");
-        CHECK(lane.points[0].fracPos >= 0.0f && lane.points[63].fracPos <= 1.0f, "Points remain in [0, 1] after setLoopBars");
-        bool sorted = true;
-        for (int i = 1; i < lane.numPoints; ++i)
-            if (lane.points[i].fracPos < lane.points[i - 1].fracPos) sorted = false;
-        CHECK(sorted, "Points sorted by fracPos");
-    }
-
-    std::cout << "\n=== 29. Headless State Round-Trip & Missing Envelopes Reset ===\n";
-    {
-        dsp::TripleBuffer<dsp::EnvelopeSnapshot> tb;
-        dsp::EnvelopeController ctrl(tb);
-        ctrl.setLoopBars(8);
-        ctrl.setLaneEnabled(dsp::kEnvRatio, true);
-        ctrl.setPoint(dsp::kEnvRatio, 1, { 0.75f, 0.9f, dsp::CurveShape::Exponential });
-
-        juce::ValueTree state("Parameters");
-        state.addChild(dsp::envelopeToValueTree(ctrl.getMasterCopy()), -1, nullptr);
-
-        // Simulate restore
-        auto envTree = state.getChildWithName("Envelopes");
-        dsp::EnvelopeSnapshot restored;
-        dsp::envelopeFromValueTree(envTree, restored);
-        ctrl.restoreMaster(restored);
-        CHECK(ctrl.getMasterCopy().loopBars == 8 && ctrl.getMasterCopy().lanes[dsp::kEnvRatio].enabled,
-              "State round-trip preserves loopBars and enables");
-
-        // Simulate older state without Envelopes child -> resets to defaults
-        juce::ValueTree oldState("Parameters");
-        if (!oldState.getChildWithName("Envelopes").isValid())
-            ctrl.resetToDefaults();
-        CHECK(ctrl.getMasterCopy().loopBars == 4 && !ctrl.getMasterCopy().lanes[dsp::kEnvRatio].enabled,
-              "Missing Envelopes child resets envelopes to defaults");
-    }
+    std::cout << "\n=== 22. Envelope controller, minimum gap, 64-point limit, state round trip ===\n";
+    newenv::controllerAndState();
 
     std::cout << "\nTotal failures: " << gFailures << "\n";
     return (gFailures == 0) ? 0 : 1;
