@@ -8,6 +8,10 @@ on:
 env:
   JUCE_VERSION: 8.0.6
 
+defaults:
+  run:
+    working-directory: BusCompressor
+
 jobs:
   build:
     name: ${{ matrix.os }}
@@ -53,5 +57,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: BusCompressor-${{ runner.os }}
-          path: build/BusCompressor_artefacts/Release/**
+          path: BusCompressor/build/*_artefacts/Release/**
           if-no-files-found: warn
